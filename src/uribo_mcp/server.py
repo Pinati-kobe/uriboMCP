@@ -123,7 +123,7 @@ def tool_get_deadlines(
         items = []
         for row in rows:
             if not include_done and is_done_effective(
-                row["is_done"], row["metadata_json"]
+                row["is_done"], row["metadata_json"], category=row["category"]
             ):
                 continue
             due = webdata.parse_dt(row["deadline"])

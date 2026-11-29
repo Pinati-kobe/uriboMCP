@@ -219,7 +219,12 @@ def normalize_submission_status(text: str | None) -> str | None:
     lowered = text.casefold()
     if "下書き" in text or "draft" in lowered:
         return "draft"
-    if any(word in text for word in ("未提出", "提出なし")) or "no attempt" in lowered or "no submission" in lowered:
+    if (
+        any(word in text for word in ("未提出", "提出なし"))
+        or "no attempt" in lowered
+        or "no submission" in lowered
+        or "not submitted" in lowered
+    ):
         return "not_submitted"
     if "提出済" in text or "submitted" in lowered:
         return "submitted"

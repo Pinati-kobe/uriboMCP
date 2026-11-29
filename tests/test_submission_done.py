@@ -95,8 +95,8 @@ def test_moodle_parser_values_used_by_the_cases() -> None:
 
 @pytest.mark.parametrize(("label", "source", "done", "status", "is_open"), CASES)
 def test_helper_combines_user_flag_and_submission(label, source, done, status, is_open) -> None:
-    assert common.is_done_effective(done, _metadata(status)) is (not is_open)
-    assert common.is_done_effective(done, json.loads(_metadata(status))) is (not is_open)
+    assert common.is_done_effective(done, _metadata(status), category="assignment") is (not is_open)
+    assert common.is_done_effective(done, json.loads(_metadata(status)), category="assignment") is (not is_open)
     assert common.is_actionable_open("assignment", done, DEADLINE, _metadata(status)) is is_open
 
 
@@ -192,3 +192,105 @@ def test_reads_never_write_is_done(settings) -> None:
 def _snapshot(db_path: Path) -> list[tuple]:
     with database(db_path, readonly=True) as conn:
         return list(conn.execute("SELECT id, is_done FROM items ORDER BY id"))
+
+
+# --- Guards on the submission route (review follow-up, #15) -----------------
+
+
+@pytest.mark.parametrize("category", ["announcement", "material", "event", "news"])
+def test_submission_route_ignores_non_actionable_categories(category) -> None:
+    submitted = _metadata("submitted")
+    assert common.is_done_effective(0, submitted, category=category) is False
+    # A user-set flag still counts for any category.
+    assert common.is_done_effective(1, submitted, category=category) is True
+    assert common.is_done_effective(1, _metadata(None), category=category) is True
+
+
+@pytest.mark.parametrize("category", sorted(common.ACTIONABLE_CATEGORIES))
+def test_submission_route_applies_to_actionable_categories(category) -> None:
+    assert common.is_done_effective(0, _metadata("submitted"), category=category) is True
+    assert common.is_done_effective(0, _metadata("not_submitted"), category=category) is False
+
+
+def test_get_deadlines_keeps_non_actionable_item_with_submitted_status(settings) -> None:
+    with database(settings.paths.db_path) as conn:
+        for category in ("announcement", "material"):
+            conn.execute(
+                """INSERT INTO items
+                   (source,source_id,category,title,course_name,deadline,is_done,metadata_json)
+                   VALUES ('beef',?,?,?,?,?,0,?)""",
+                (f"{category}/x", category, f"{category}-submitted-word", COURSE,
+                 DEADLINE, _metadata("submitted")),
+            )
+        conn.commit()
+    for include_done in (False, True):
+        result = tool_get_deadlines(
+            settings, date_from="2026-08-03", date_to="2026-08-03", include_done=include_done
+        )
+        flags = {item["title"]: item["is_done"] for item in result["deadlines"]}
+        assert flags["announcement-submitted-word"] is False
+        assert flags["material-submitted-word"] is False
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Not submitted", "not_submitted"),
+        ("Not submitted - Not graded", "not_submitted"),
+        ("NOT SUBMITTED", "not_submitted"),
+        ("Submitted for grading", "submitted"),
+        ("提出済み - 評価のため", "submitted"),
+        ("未提出", "not_submitted"),
+        ("下書き (未提出)", "draft"),
+    ],
+)
+def test_moodle_english_not_submitted(text, expected) -> None:
+    assert normalize_submission_status(text) == expected
+
+
+BAD_METADATA = {
+    "meta-null": None,
+    "meta-empty": "",
+    "meta-invalid": "{not json",
+    "meta-list": json.dumps(["submitted"]),
+}
+
+
+def _allow_null_metadata(conn) -> None:
+    """Rebuild items without its NOT NULL constraint so a NULL can be stored.
+
+    The current schema forbids NULL in metadata_json; the copy stands in for a
+    damaged or hand-edited database.  CREATE TABLE ... AS drops constraints.
+    """
+    conn.execute("CREATE TABLE items_loose AS SELECT * FROM items")
+    conn.execute("DROP TABLE items")
+    conn.execute("ALTER TABLE items_loose RENAME TO items")
+
+
+def test_get_deadlines_tolerates_bad_metadata(settings) -> None:
+    with database(settings.paths.db_path) as conn:
+        _allow_null_metadata(conn)
+        for label, raw in BAD_METADATA.items():
+            conn.execute(
+                """INSERT INTO items
+                   (id,source,source_id,category,title,course_name,deadline,
+                    importance,is_read,is_done,metadata_json)
+                   VALUES ((SELECT MAX(id)+1 FROM items),'beef',?,'assignment',?,?,?,
+                           'action_required',0,0,?)""",
+                (f"assignment/{label}", label, COURSE, DEADLINE, raw),
+            )
+        conn.commit()
+        stored = dict(
+            conn.execute(
+                "SELECT title, metadata_json FROM items WHERE title LIKE 'meta-%'"
+            )
+        )
+    assert stored == BAD_METADATA
+    for include_done in (False, True):
+        result = tool_get_deadlines(
+            settings, date_from="2026-08-03", date_to="2026-08-03", include_done=include_done
+        )
+        flags = {item["title"]: item["is_done"] for item in result["deadlines"]}
+        assert {label: flags.get(label) for label in BAD_METADATA} == dict.fromkeys(
+            BAD_METADATA, False
+        )

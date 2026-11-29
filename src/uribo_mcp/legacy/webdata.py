@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .common import (
+    ACTIONABLE_CATEGORIES,
     CATEGORY_LABELS,
     clean,
     is_actionable_open,
@@ -40,7 +41,7 @@ def importance_key(value: str | None) -> str: return value if value in {"action_
 
 def map_item(row, *, include_body: bool = False) -> dict[str, Any]:
     category, source, imp = category_meta(row["category"]), source_meta(row["source"]), importance_key(row["importance"])
-    body = row["body"] or ""; result = {"id": row["id"], "source": row["source"], "source_label": source["label"], "source_full": source["full"], "source_mark": source["mark"], "category": row["category"], "cat_key": category["key"], "cat_label": category["label"], "importance": imp, "title": row["title"], "summary": clean(body)[:64] + ("…" if len(clean(body)) > 64 else ""), "course_name": row["course_name"], "url": row["url"], "published_at": row["published_at"], "deadline": row["deadline"], "is_read": bool(row["is_read"]), "is_done": is_done_effective(row["is_done"], row_metadata(row)), "is_actionable": row["category"] in {"assignment", "test", "survey"}, "cluster_id": row["cluster_id"], "alts": []}
+    body = row["body"] or ""; result = {"id": row["id"], "source": row["source"], "source_label": source["label"], "source_full": source["full"], "source_mark": source["mark"], "category": row["category"], "cat_key": category["key"], "cat_label": category["label"], "importance": imp, "title": row["title"], "summary": clean(body)[:64] + ("…" if len(clean(body)) > 64 else ""), "course_name": row["course_name"], "url": row["url"], "published_at": row["published_at"], "deadline": row["deadline"], "is_read": bool(row["is_read"]), "is_done": is_done_effective(row["is_done"], row_metadata(row), category=row["category"]), "is_actionable": row["category"] in ACTIONABLE_CATEGORIES, "cluster_id": row["cluster_id"], "alts": []}
     if include_body: result["body"] = body
     return result
 

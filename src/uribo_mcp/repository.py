@@ -1124,7 +1124,9 @@ class Repository:
         out = dict(row)
         if fields == "summary":
             summary = {key: out[key] for key in ITEM_SUMMARY_FIELDS if key in out}
-            summary["is_done"] = is_done_effective(out["is_done"], out.get("metadata_json"))
+            summary["is_done"] = is_done_effective(
+                out["is_done"], out.get("metadata_json"), category=out.get("category")
+            )
             summary["available"] = bool(out["available"])
             if include_body:
                 summary["body"] = out.get("body")
@@ -1141,7 +1143,7 @@ class Repository:
             ]
         out["metadata"] = metadata
         out["is_read"] = bool(out["is_read"])
-        out["is_done"] = is_done_effective(out["is_done"], metadata)
+        out["is_done"] = is_done_effective(out["is_done"], metadata, category=out.get("category"))
         out["available"] = bool(out["available"])
         if not include_body:
             out.pop("body", None)

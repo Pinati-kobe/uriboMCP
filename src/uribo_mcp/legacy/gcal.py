@@ -19,7 +19,7 @@ def build_desired_events(items: list[dict[str, Any]], now: datetime, *, past_day
     result: dict[str, dict] = {}
     for item in items:
         deadline, published = parse_datetime(item.get("deadline")), parse_datetime(item.get("published_at"))
-        date = deadline if is_actionable_open(item.get("category"), item.get("is_done"), item.get("deadline")) else (deadline or published if item.get("category") == "event" else None)
+        date = deadline if is_actionable_open(item.get("category"), item.get("is_done"), item.get("deadline"), item.get("metadata_json", item.get("metadata"))) else (deadline or published if item.get("category") == "event" else None)
         if not date or not -past_days <= (date.date() - now.date()).days <= future_days: continue
         all_day = item.get("category") == "event"; key = make_key(item["source"], item["source_id"])
         result.setdefault(key, {"key": key, "summary": f"[{CATEGORY_LABELS.get(item.get('category'), 'その他')}] {item['title']}", "description": _description(item), "all_day": all_day, "start": date.date().isoformat() if all_day else date.isoformat(), "end": (date.date() + timedelta(days=1)).isoformat() if all_day else (date + timedelta(minutes=30)).isoformat()})

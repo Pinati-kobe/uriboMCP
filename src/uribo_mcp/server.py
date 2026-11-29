@@ -8,6 +8,7 @@ from typing import Any, Literal
 from uribo_mcp.config import Settings, load_settings
 from uribo_mcp.db import database
 from uribo_mcp.legacy import webdata
+from uribo_mcp.legacy.common import is_done_effective
 from uribo_mcp.repository import Repository, normalize_search
 
 JST = timezone(timedelta(hours=9))
@@ -121,7 +122,9 @@ def tool_get_deadlines(
         ).fetchall()
         items = []
         for row in rows:
-            if not include_done and row["is_done"]:
+            if not include_done and is_done_effective(
+                row["is_done"], row["metadata_json"]
+            ):
                 continue
             due = webdata.parse_dt(row["deadline"])
             if not due or (start and due < start) or (end and due > end):

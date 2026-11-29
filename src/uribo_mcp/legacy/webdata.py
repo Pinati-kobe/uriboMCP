@@ -9,7 +9,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from .common import CATEGORY_LABELS, clean, is_actionable_open, parse_datetime
+from .common import (
+    CATEGORY_LABELS,
+    clean,
+    is_actionable_open,
+    is_done_effective,
+    parse_datetime,
+    row_metadata,
+)
 
 SOURCE_META = {
     "beef": {"label": "BEEF+", "full": "LMS (BEEF+)", "mark": "oklch(0.72 0.115 212)"},
@@ -33,14 +40,14 @@ def importance_key(value: str | None) -> str: return value if value in {"action_
 
 def map_item(row, *, include_body: bool = False) -> dict[str, Any]:
     category, source, imp = category_meta(row["category"]), source_meta(row["source"]), importance_key(row["importance"])
-    body = row["body"] or ""; result = {"id": row["id"], "source": row["source"], "source_label": source["label"], "source_full": source["full"], "source_mark": source["mark"], "category": row["category"], "cat_key": category["key"], "cat_label": category["label"], "importance": imp, "title": row["title"], "summary": clean(body)[:64] + ("…" if len(clean(body)) > 64 else ""), "course_name": row["course_name"], "url": row["url"], "published_at": row["published_at"], "deadline": row["deadline"], "is_read": bool(row["is_read"]), "is_done": bool(row["is_done"]), "is_actionable": row["category"] in {"assignment", "test", "survey"}, "cluster_id": row["cluster_id"], "alts": []}
+    body = row["body"] or ""; result = {"id": row["id"], "source": row["source"], "source_label": source["label"], "source_full": source["full"], "source_mark": source["mark"], "category": row["category"], "cat_key": category["key"], "cat_label": category["label"], "importance": imp, "title": row["title"], "summary": clean(body)[:64] + ("…" if len(clean(body)) > 64 else ""), "course_name": row["course_name"], "url": row["url"], "published_at": row["published_at"], "deadline": row["deadline"], "is_read": bool(row["is_read"]), "is_done": is_done_effective(row["is_done"], row_metadata(row)), "is_actionable": row["category"] in {"assignment", "test", "survey"}, "cluster_id": row["cluster_id"], "alts": []}
     if include_body: result["body"] = body
     return result
 
 
 def get_actions(conn) -> list[dict]:
     rows = conn.execute("SELECT * FROM items WHERE category IN ('assignment','test','survey') AND is_done=0 AND deadline IS NOT NULL ORDER BY deadline").fetchall()
-    return [map_item(row, include_body=True) for row in rows]
+    return [map_item(row, include_body=True) for row in rows if is_actionable_open(row["category"], row["is_done"], row["deadline"], row["metadata_json"])]
 
 
 def get_feed(conn, now: datetime | None = None, *, limit: int = 100) -> list[dict]:
@@ -139,7 +146,7 @@ def delete_course_note(conn, note_id: int) -> bool:
 
 def get_course_related(conn, course_names: list[str], *, announcement_limit: int = 10) -> dict[str, Any]:
     names = {_normalize_course(x) for x in course_names}; rows = [r for r in conn.execute("SELECT * FROM items WHERE course_name IS NOT NULL") if _normalize_course(r["course_name"]) in names]
-    open_items = [map_item(r) for r in rows if is_actionable_open(r["category"], r["is_done"], r["deadline"])]
+    open_items = [map_item(r) for r in rows if is_actionable_open(r["category"], r["is_done"], r["deadline"], r["metadata_json"])]
     open_items.sort(key=lambda x: x["deadline"] or "")
     announcements = [map_item(r) for r in rows if r["category"] in {"announcement", "event", "material"}][:announcement_limit]
     links = [{"course_name": r["course_name"], "url": f"https://beefplus.center.kobe-u.ac.jp/lms/course?idnumber={r['idnumber']}"} for r in conn.execute("SELECT DISTINCT course_name,idnumber FROM timetable WHERE idnumber IS NOT NULL") if _normalize_course(r["course_name"]) in names]

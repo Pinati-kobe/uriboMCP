@@ -73,7 +73,7 @@ uribo-mcp が未登録です。https://github.com/Pinati-kobe/uriboMCP の
 | ツール | 起きること |
 | --- | --- |
 | `start_refresh` | 大学のサイトへアクセスして同期を始める |
-| `mark_done` | 項目を完了／未完了にする（LMS への提出ではない） |
+| `mark_done` | 項目を完了／未完了にする（LMS への提出ではない。LMS で提出済みの課題は未完了に戻しても `is_done` は true のまま） |
 | `acknowledge_notifications` | 更新通知を確認済みにする |
 | `export_materials` | 教材を書き出し先フォルダへコピーする |
 

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from uribo_mcp.errors import ContentNotFound, ExportPathError
+from uribo_mcp.legacy.common import is_done_effective
 from uribo_mcp.models import AttachmentRecord, CourseRecord, ItemRecord, UpsertResult
 
 TRACKED_ITEM_FIELDS = (
@@ -1123,7 +1124,7 @@ class Repository:
         out = dict(row)
         if fields == "summary":
             summary = {key: out[key] for key in ITEM_SUMMARY_FIELDS if key in out}
-            summary["is_done"] = bool(out["is_done"])
+            summary["is_done"] = is_done_effective(out["is_done"], out.get("metadata_json"))
             summary["available"] = bool(out["available"])
             if include_body:
                 summary["body"] = out.get("body")
@@ -1140,7 +1141,7 @@ class Repository:
             ]
         out["metadata"] = metadata
         out["is_read"] = bool(out["is_read"])
-        out["is_done"] = bool(out["is_done"])
+        out["is_done"] = is_done_effective(out["is_done"], metadata)
         out["available"] = bool(out["available"])
         if not include_body:
             out.pop("body", None)

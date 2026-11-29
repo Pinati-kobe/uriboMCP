@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from datetime import datetime
@@ -24,8 +25,31 @@ def parse_datetime(value: str | None) -> datetime | None:
         return None
 
 
-def is_actionable_open(category: str | None, is_done: Any, deadline: str | None) -> bool:
-    return category in {"assignment", "test", "survey"} and not bool(is_done) and bool(deadline)
+def is_done_effective(is_done: Any, metadata: Any = None) -> bool:
+    """Done when the user marked it (``is_done``) or the LMS reports it submitted.
+
+    ``metadata`` is the item's ``metadata_json`` text or its decoded dict.  Only
+    the exact ``submitted`` value counts; ``not_submitted``/``draft``/missing do
+    not.  Read-only: sync never writes ``is_done``, which the user owns.
+    """
+    if bool(is_done):
+        return True
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata or "{}")
+        except ValueError:
+            return False
+    return isinstance(metadata, dict) and metadata.get("submission_status") == "submitted"
+
+
+def row_metadata(row: Any) -> Any:
+    """``metadata_json`` of a DB row or dict, or ``None`` when it was not selected."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    return row["metadata_json"] if "metadata_json" in keys else None
+
+
+def is_actionable_open(category: str | None, is_done: Any, deadline: str | None, metadata: Any = None) -> bool:
+    return category in {"assignment", "test", "survey"} and not is_done_effective(is_done, metadata) and bool(deadline)
 
 
 CATEGORY_LABELS = {

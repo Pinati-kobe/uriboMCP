@@ -2,7 +2,7 @@
 
 神戸大学生向けの、ローカルで動く MCP サーバーです。
 BEEF+ の授業資料・課題・お知らせ、うりぼーネットの掲示、学部サイトのお知らせなどを
-自分の PC に同期し、Claude Code・Claude Desktop・Codex・hemes agentなどから
+自分の PC に同期し、Claude Code・Claude Desktop・Codex・Hermes Agent などから
 「締切の近い課題は？」「第 3 回の授業内容は？」「位数の定義がされたのって第何回？」のように聞けるようにします。
 
 - 対象: 神戸大学生（Windows 11 or macOS）

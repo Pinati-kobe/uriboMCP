@@ -49,11 +49,15 @@ def _id_from_url(url: str) -> tuple[str | None, str | None]:
 
 
 def parse_timetable(html: str) -> list[dict]:
+    """Parse the BEEF+ timetable grid; raise ValueError when no grid rows exist."""
     soup = BeautifulSoup(html, "html.parser")
+    grid_rows = soup.select(".div-table-data-row")
+    if not grid_rows:
+        raise ValueError("BEEF+ timetable page has no timetable grid")
     term = soup.select_one("#kikanCd option[selected]")
     quarter = clean(term.get_text()) if term else None
     rows: list[dict] = []
-    for tr in soup.select(".div-table-data-row"):
+    for tr in grid_rows:
         period_el = tr.select_one(".div-table-colomn-period")
         period_m = re.search(r"(\d)", (period_el.get_text() if period_el else "").translate(str.maketrans("０１２３４５６７８９", "0123456789")))
         if not period_m: continue

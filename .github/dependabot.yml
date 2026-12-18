@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # server.py imports mcp.server.fastmcp, which mcp 2 removed (see pyproject.toml).
+      - dependency-name: "mcp"
+        update-types: ["version-update:semver-major"]
     groups:
       uv:
         patterns: ["*"]

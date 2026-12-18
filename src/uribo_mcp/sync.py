@@ -42,6 +42,7 @@ TIMETABLE_FIELDS = (
 # update, so a zero timeout would fail a job whose worker was merely starting
 # at that moment.  A real second sync still fails after the wait.
 LOCK_WAIT_SECONDS = 5.0
+ORPHAN_QUEUED_MINUTES = 10
 
 
 def _timetable_values(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -114,6 +115,53 @@ def get_refresh_status(settings: Settings, job_id: str | None = None) -> dict[st
         return {"jobs": [_job_row(conn, row["id"]) for row in rows]}
 
 
+def _spawn_worker(settings: Settings, job_id: str) -> tuple[dict[str, Any] | None, Path]:
+    """Open the job log, spawn the background worker, and record its PID."""
+    log_path = settings.paths.jobs_log_dir / f"{job_id}.log"
+    command = [
+        sys.executable,
+        "-m",
+        "uribo_mcp",
+        "_worker",
+        "--job-id",
+        job_id,
+        "--root",
+        str(settings.paths.root),
+    ]
+    if settings.config_path:
+        command.extend(["--config", str(settings.config_path)])
+    environment = os.environ.copy()
+    if settings.config_path:
+        environment[ENV_CONFIG] = str(settings.config_path)
+    try:
+        with log_path.open("a", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                command,
+                cwd=settings.paths.root,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                close_fds=True,
+                **hidden_process_kwargs(),
+            )
+    except Exception as exc:
+        _set_job(
+            settings,
+            job_id,
+            status="failed",
+            step="failed",
+            error=f"worker could not start: {type(exc).__name__}: {exc}",
+            finished=True,
+        )
+        raise
+    with database(settings.paths.db_path) as conn:
+        conn.execute("UPDATE sync_jobs SET pid=? WHERE id=?", (process.pid, job_id))
+        conn.commit()
+        job = _job_row(conn, job_id)
+    return job, log_path
+
+
 def start_refresh(
     settings: Settings,
     *,
@@ -150,37 +198,7 @@ def start_refresh(
         )
         conn.commit()
 
-    log_path = settings.paths.jobs_log_dir / f"{job_id}.log"
-    command = [
-        sys.executable,
-        "-m",
-        "uribo_mcp",
-        "_worker",
-        "--job-id",
-        job_id,
-        "--root",
-        str(settings.paths.root),
-    ]
-    if settings.config_path:
-        command.extend(["--config", str(settings.config_path)])
-    environment = os.environ.copy()
-    if settings.config_path:
-        environment[ENV_CONFIG] = str(settings.config_path)
-    with log_path.open("a", encoding="utf-8") as log:
-        process = subprocess.Popen(
-            command,
-            cwd=settings.paths.root,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=log,
-            close_fds=True,
-            **hidden_process_kwargs(),
-        )
-    with database(settings.paths.db_path) as conn:
-        conn.execute("UPDATE sync_jobs SET pid=? WHERE id=?", (process.pid, job_id))
-        conn.commit()
-        job = _job_row(conn, job_id)
+    job, log_path = _spawn_worker(settings, job_id)
     return {"started": True, "job": job, "log_path": str(log_path)}
 
 
@@ -192,7 +210,20 @@ def run_job(settings: Settings, job_id: str) -> dict[str, Any]:
             raise KeyError(f"Unknown sync job: {job_id}")
     try:
         with lock.acquire(timeout=LOCK_WAIT_SECONDS):
-            _set_job(settings, job_id, status="running", progress=0.01, step="starting")
+            with database(settings.paths.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE sync_jobs
+                       SET status='running',
+                           started_at=COALESCE(started_at, ?),
+                           progress=?,
+                           current_step=?
+                       WHERE id=? AND status='queued'""",
+                    (utc_now(), 0.01, "starting", job_id),
+                )
+                conn.commit()
+                claimed = cursor.rowcount > 0
+            if not claimed:
+                return {}
             result = synchronize(
                 settings,
                 scope=str(job["scope"]),
@@ -294,27 +325,43 @@ def recover_stale_jobs(settings: Settings) -> int:
 
 
 def reclaim_orphaned_jobs(settings: Settings) -> int:
-    """Fail 'running' jobs whose worker no longer holds the sync lock.
+    """Fail orphaned 'running' jobs and stale pid-less 'queued' jobs.
 
     A worker takes the lock before it marks its job 'running' and keeps it
     until the job is finished, so a free lock means the worker died (crash,
     sleep, forced exit) and waiting for ``job_stale_hours`` would only delay
-    the next refresh.  'queued' jobs are left alone: their worker may simply
-    not have acquired the lock yet.
+    the next refresh.  A 'queued' job with no PID older than
+    ``ORPHAN_QUEUED_MINUTES`` means the launcher died before spawning a
+    worker; 'queued' jobs that already have a PID are left alone because
+    their worker may still be waiting for the lock.
     """
     lock = FileLock(str(settings.paths.lock_path))
+    cutoff = (
+        (datetime.now(UTC) - timedelta(minutes=ORPHAN_QUEUED_MINUTES))
+        .replace(microsecond=0)
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
     try:
         with lock.acquire(timeout=0):
+            now = utc_now()
             with database(settings.paths.db_path) as conn:
-                cursor = conn.execute(
+                running = conn.execute(
                     """UPDATE sync_jobs
                        SET status='failed', finished_at=?,
                            error_message='worker exited without finishing'
                        WHERE status='running'""",
-                    (utc_now(),),
+                    (now,),
+                )
+                queued = conn.execute(
+                    """UPDATE sync_jobs
+                       SET status='failed', finished_at=?,
+                           error_message='worker never started'
+                       WHERE status='queued' AND pid IS NULL
+                         AND datetime(requested_at) < ?""",
+                    (now, cutoff),
                 )
                 conn.commit()
-                return cursor.rowcount
+                return running.rowcount + queued.rowcount
     except Timeout:
         return 0
 

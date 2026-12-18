@@ -403,12 +403,28 @@ def _row_status(element: Tag, category: str, raw_text: str) -> str | None:
     return _status(raw_text)
 
 
+_TITLE_SELECTORS = (
+    ".title, .contents-title, .material-title, .report-title, "
+    ".fileDownload, .course-view-material-file-name, "
+    ".material-file-name, h1, h2, h3, h4, a"
+)
+_MATERIAL_TITLE_CLASSES = frozenset({"material-file-name", "fileDownload"})
+
+
+def _legacy_title(element: Tag) -> str:
+    """Return the title produced by the pre-fix selector (outer element text)."""
+    candidate = element.select_one(_TITLE_SELECTORS)
+    return _text(candidate) or _text(element).split(" ")[0]
+
+
 def _title(element: Tag) -> str:
-    candidate = element.select_one(
-        ".title, .contents-title, .material-title, .report-title, "
-        ".fileDownload, .course-view-material-file-name, "
-        ".material-file-name, h1, h2, h3, h4, a"
-    )
+    candidate = element.select_one(_TITLE_SELECTORS)
+    if candidate is not None and not _MATERIAL_TITLE_CLASSES.intersection(
+        candidate.get("class") or ()
+    ):
+        inner = candidate.select_one(".material-file-name, .fileDownload")
+        if inner is not None and _text(inner):
+            candidate = inner
     return _text(candidate) or _text(element).split(" ")[0]
 
 
@@ -516,6 +532,7 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
     overview_el = soup.select_one("#courseOverview, .course-overview, .course-description, .course-summary")
     overview = _text(overview_el) or (header or {}).get("summary") or None
     contents: list[CourseContent] = []
+    legacy_titles: list[str | None] = []
     seen: set[str] = set()
     for element in _content_candidates(soup):
         link = element if element.name == "a" and element.has_attr("href") else element.select_one("a[href]")
@@ -529,6 +546,11 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
         if not content_title:
             continue
         seen.add(stable_id)
+        legacy_title = (
+            legacy
+            if category == "material" and (legacy := _legacy_title(element)) != content_title
+            else None
+        )
         raw_text = _text(element)
         published, deadline, until = _date_fields(raw_text)
         available_from = None
@@ -566,7 +588,11 @@ def parse_course_page(html: str, *, idnumber: str | None = None, base_url: str =
             available_from=available_from, available_until=until, submission_status=_row_status(element, category, raw_text), group_title=group_title or None,
             attachments=attachments, metadata=metadata,
         ))
-    return CoursePage(str(page_id), title, overview, tuple(contents), header).to_dict()
+        legacy_titles.append(legacy_title)
+    result = CoursePage(str(page_id), title, overview, tuple(contents), header).to_dict()
+    for item_dict, legacy_title in zip(result["contents"], legacy_titles, strict=True):
+        item_dict["legacy_title"] = legacy_title
+    return result
 
 
 def _contents_field(root: Tag) -> str | None:

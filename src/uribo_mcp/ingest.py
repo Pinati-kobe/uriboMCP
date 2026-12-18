@@ -716,6 +716,9 @@ class CourseIngestor:
             published_at=published_at,
             deadline=deadline,
             metadata=metadata,
+            legacy_title=(
+                content.get("legacy_title") if category == "material" else None
+            ),
         )
 
     def _fetch_detail(

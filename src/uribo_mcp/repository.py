@@ -176,6 +176,11 @@ def make_snippet(text: str, tokens: Sequence[str], *, snippet_chars: int) -> str
     return window
 
 
+def _clean_title_ws(value: str | None) -> str:
+    """Collapse whitespace identically to ``course.parser._text`` (no NFKC/casefold)."""
+    return re.sub(r"[\s\u3000]+", " ", value or "").strip()
+
+
 def _notification_kind(category: str, created: bool, changed: Sequence[str]) -> str | None:
     if category not in NOTIFICATION_CATEGORIES:
         return None
@@ -350,6 +355,13 @@ class Repository:
         )
         revision_id = None
         if changed:
+            legacy_title = data.get("legacy_title")
+            suppress_notification = (
+                changed == ("title",)
+                and legacy_title is not None
+                and _clean_title_ws(existing["title"])
+                == _clean_title_ws(str(legacy_title))
+            )
             revision_id = self._record_revision(
                 int(existing["id"]),
                 payload["source"],
@@ -359,6 +371,7 @@ class Repository:
                 {key: existing[key] for key in changed},
                 {key: payload[key] for key in changed},
                 category=payload["category"],
+                notify=not suppress_notification,
             )
         self.conn.commit()
         return UpsertResult(
@@ -615,6 +628,7 @@ class Repository:
         after: dict[str, Any] | None,
         *,
         category: str,
+        notify: bool = True,
     ) -> int:
         cur = self.conn.execute(
             """INSERT INTO item_revisions
@@ -632,7 +646,11 @@ class Repository:
             ),
         )
         revision_id = int(cur.lastrowid)
-        kind = _notification_kind(category, change_type == "created", changed_fields)
+        kind = (
+            _notification_kind(category, change_type == "created", changed_fields)
+            if notify
+            else None
+        )
         if kind:
             title = (after or before or {}).get("title") or source_id
             course_name = (after or before or {}).get("course_name")

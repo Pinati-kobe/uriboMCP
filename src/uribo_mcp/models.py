@@ -38,6 +38,7 @@ class ItemRecord:
     deadline: str | None = None
     remote_updated_at: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    legacy_title: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

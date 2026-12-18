@@ -162,11 +162,33 @@ def _spawn_worker(settings: Settings, job_id: str) -> tuple[dict[str, Any] | Non
     return job, log_path
 
 
+def _utc_sqlite_now() -> str:
+    return (
+        datetime.now(UTC)
+        .replace(microsecond=0)
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+
+def _active_covers_request(
+    active_job: dict[str, Any], *, scope: str
+) -> bool:
+    """Return True when an active job already covers ``scope``."""
+    active_scope = active_job["scope"]
+    if active_scope == "all":
+        return True
+    active_course_ids = list(
+        (active_job.get("parameters") or {}).get("course_ids") or []
+    )
+    return active_scope == scope and not active_course_ids
+
+
 def start_refresh(
     settings: Settings,
     *,
     scope: str = "all",
     course_ids: list[str] | None = None,
+    defer_if_active: bool = False,
 ) -> dict[str, Any]:
     allowed_scopes = {"all", "courses", *settings.sync.enabled_sources}
     if scope not in allowed_scopes:
@@ -179,27 +201,152 @@ def start_refresh(
     recover_stale_jobs(settings)
     reclaim_orphaned_jobs(settings)
     with database(settings.paths.db_path) as conn:
-        active = conn.execute(
-            """SELECT * FROM sync_jobs
-               WHERE status IN ('queued','running')
-               ORDER BY requested_at DESC LIMIT 1"""
-        ).fetchone()
-        if active:
-            return {
-                "started": False,
-                "reason": "refresh_already_active",
-                "job": _job_row(conn, active["id"]),
-            }
-        job_id = uuid.uuid4().hex
-        conn.execute(
-            """INSERT INTO sync_jobs(id, scope, parameters_json, status, current_step)
-               VALUES (?, ?, ?, 'queued', 'waiting for worker')""",
-            (job_id, scope, json.dumps(parameters, ensure_ascii=False)),
-        )
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            active = conn.execute(
+                """SELECT id FROM sync_jobs
+                   WHERE status IN ('queued','running')
+                   ORDER BY requested_at DESC LIMIT 1"""
+            ).fetchone()
+            if active:
+                active_job = _job_row(conn, active["id"])
+                if not defer_if_active or (
+                    active_job is not None
+                    and _active_covers_request(active_job, scope=scope)
+                ):
+                    conn.commit()
+                    return {
+                        "started": False,
+                        "reason": "refresh_already_active",
+                        "job": active_job,
+                    }
+                existing = conn.execute(
+                    """SELECT id FROM sync_jobs
+                       WHERE status='deferred' AND scope=?
+                       ORDER BY requested_at ASC, rowid ASC LIMIT 1""",
+                    (scope,),
+                ).fetchone()
+                if existing:
+                    deferred_job = _job_row(conn, existing["id"])
+                    conn.commit()
+                    return {
+                        "started": False,
+                        "reason": "deferred_until_active_finishes",
+                        "job": deferred_job,
+                    }
+                job_id = uuid.uuid4().hex
+                conn.execute(
+                    """INSERT INTO sync_jobs(id, scope, parameters_json, status, current_step)
+                       VALUES (?, ?, ?, 'deferred', 'waiting for the active refresh')""",
+                    (job_id, scope, json.dumps(parameters, ensure_ascii=False)),
+                )
+                conn.commit()
+                return {
+                    "started": False,
+                    "reason": "deferred_until_active_finishes",
+                    "job": _job_row(conn, job_id),
+                }
+            job_id = uuid.uuid4().hex
+            conn.execute(
+                """INSERT INTO sync_jobs(id, scope, parameters_json, status, current_step)
+                   VALUES (?, ?, ?, 'queued', 'waiting for worker')""",
+                (job_id, scope, json.dumps(parameters, ensure_ascii=False)),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
     job, log_path = _spawn_worker(settings, job_id)
     return {"started": True, "job": job, "log_path": str(log_path)}
+
+
+def _stale_job_cutoff(settings: Settings) -> str:
+    return (
+        (datetime.now(UTC) - timedelta(hours=settings.sync.job_stale_hours))
+        .replace(microsecond=0)
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+
+def _expire_deferred_jobs(
+    conn,
+    settings: Settings,
+    *,
+    finished_at: str | None = None,
+    cutoff: str | None = None,
+) -> int:
+    """Mark deferred jobs older than ``job_stale_hours`` as failed."""
+    cursor = conn.execute(
+        """UPDATE sync_jobs
+           SET status='failed', finished_at=?, error_message='deferred refresh expired'
+           WHERE status='deferred' AND requested_at<?""",
+        (finished_at or utc_now(), cutoff or _stale_job_cutoff(settings)),
+    )
+    return cursor.rowcount
+
+
+def _promote_next_deferred_job(
+    settings: Settings, tried_ids: set[str]
+) -> str | None:
+    """Expire stale deferred jobs and promote the oldest remaining one."""
+    with database(settings.paths.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _expire_deferred_jobs(conn, settings)
+            active = conn.execute(
+                """SELECT 1 FROM sync_jobs
+                   WHERE status IN ('queued','running')
+                   LIMIT 1"""
+            ).fetchone()
+            if active is not None:
+                conn.commit()
+                return None
+            row = conn.execute(
+                """SELECT id FROM sync_jobs
+                   WHERE status='deferred'
+                   ORDER BY requested_at ASC, rowid ASC
+                   LIMIT 1"""
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            candidate_id = str(row["id"])
+            if candidate_id in tried_ids:
+                conn.commit()
+                return None
+            tried_ids.add(candidate_id)
+            cursor = conn.execute(
+                """UPDATE sync_jobs
+                   SET status='queued',
+                       requested_at=?,
+                       current_step='queued'
+                   WHERE id=? AND status='deferred'""",
+                (_utc_sqlite_now(), candidate_id),
+            )
+            conn.commit()
+            return candidate_id if cursor.rowcount > 0 else None
+        except BaseException:
+            conn.rollback()
+            raise
+
+
+def start_deferred_refresh(settings: Settings) -> dict[str, Any] | None:
+    """Expire stale deferred jobs, then promote and start the oldest remaining one."""
+    tried_ids: set[str] = set()
+    try:
+        while True:
+            job_id = _promote_next_deferred_job(settings, tried_ids)
+            if job_id is None:
+                return None
+            try:
+                job, _log_path = _spawn_worker(settings, job_id)
+                return job
+            except Exception:
+                LOGGER.exception("failed to start deferred refresh %s", job_id)
+    except Exception:
+        LOGGER.exception("failed to start deferred refresh")
+        return None
 
 
 def run_job(settings: Settings, job_id: str) -> dict[str, Any]:
@@ -263,6 +410,8 @@ def run_job(settings: Settings, job_id: str) -> dict[str, Any]:
             finished=True,
         )
         raise
+    finally:
+        start_deferred_refresh(settings)
 
 
 def _set_job(
@@ -310,18 +459,20 @@ def _set_job(
 
 
 def recover_stale_jobs(settings: Settings) -> int:
-    cutoff = (
-        datetime.now(UTC) - timedelta(hours=settings.sync.job_stale_hours)
-    ).replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = _stale_job_cutoff(settings)
+    now = utc_now()
     with database(settings.paths.db_path) as conn:
-        cursor = conn.execute(
+        stale_active = conn.execute(
             """UPDATE sync_jobs
                SET status='failed', finished_at=?, error_message='worker became stale'
                WHERE status IN ('queued','running') AND requested_at<?""",
-            (utc_now(), cutoff),
+            (now, cutoff),
+        )
+        stale_deferred = _expire_deferred_jobs(
+            conn, settings, finished_at=now, cutoff=cutoff
         )
         conn.commit()
-        return cursor.rowcount
+        return stale_active.rowcount + stale_deferred
 
 
 def reclaim_orphaned_jobs(settings: Settings) -> int:
@@ -1304,6 +1455,7 @@ __all__ = [
     "reclaim_orphaned_jobs",
     "recover_stale_jobs",
     "run_job",
+    "start_deferred_refresh",
     "start_refresh",
     "synchronize",
     "worker_main",

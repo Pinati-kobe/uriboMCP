@@ -28,11 +28,17 @@ def run_scheduled_refresh(
     settings = load_settings(config_path, root=root)
     settings.ensure_directories()
     recover_stale_jobs(settings)
-    result = start_refresh(settings, scope=scope)
+    result = start_refresh(settings, scope=scope, defer_if_active=True)
+    if result.get("started"):
+        status = "started"
+    elif result.get("reason") == "deferred_until_active_finishes":
+        status = "deferred"
+    else:
+        status = "skipped"
     event = {
         "timestamp": datetime.now(UTC).isoformat(),
         "scope": scope,
-        "status": "started" if result.get("started") else "skipped",
+        "status": status,
         "reason": result.get("reason"),
         "job_id": (result.get("job") or {}).get("id"),
     }

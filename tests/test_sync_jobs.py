@@ -43,6 +43,9 @@ def test_start_refresh_is_nonblocking_and_deduplicates(
 
 
 def test_worker_persists_structured_result(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "config.local.toml").write_text(
+        '[sync]\nenabled_sources = ["csi"]\n', encoding="utf-8"
+    )
     settings = load_settings(root=tmp_path)
     monkeypatch.setattr(
         "uribo_mcp.sync.subprocess.Popen", lambda *args, **kwargs: FakeProcess()

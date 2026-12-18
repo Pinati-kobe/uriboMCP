@@ -88,6 +88,16 @@ def actions(payload):
     return {action["kind"]: action for action in payload["actions"]}
 
 
+def make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    """Create a symlink, or skip the test when the OS denies symlink creation."""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 1314:
+            pytest.skip(f"symlink creation requires privilege: {exc}")
+        raise
+
+
 # --- display ------------------------------------------------------------------------------------
 
 
@@ -143,8 +153,8 @@ def test_the_cache_walk_does_not_follow_or_count_symlinks(settings, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "big.bin").write_bytes(b"x" * 1000)
-    (settings.paths.cache_dir / "link").symlink_to(outside, target_is_directory=True)
-    (settings.paths.cache_dir / "file-link").symlink_to(outside / "big.bin")
+    make_symlink(settings.paths.cache_dir / "link", outside, target_is_directory=True)
+    make_symlink(settings.paths.cache_dir / "file-link", outside / "big.bin")
 
     assert storage.storage_report(settings)["cache"] == {"bytes": 0, "files": 0}
 
@@ -304,7 +314,7 @@ def test_a_file_that_a_symlink_points_at_is_not_removed_through_the_link(setting
     add_file(settings, course, 1, "kept.pdf", b"payload")
     outside = tmp_path / "outside.pdf"
     outside.write_bytes(b"payload")
-    (settings.paths.cache_dir / "link.pdf").symlink_to(outside)
+    make_symlink(settings.paths.cache_dir / "link.pdf", outside)
 
     storage.prune(settings, orphans=True, apply=True, now=NOW)
 
@@ -1021,7 +1031,7 @@ def test_archive_leaves_symlinks_and_files_outside_the_cache_alone(settings, arc
     outside.write_bytes(b"not in the cache")
     link = settings.paths.cache_dir / "attachments" / str(course) / "link.pdf"
     link.parent.mkdir(parents=True)
-    link.symlink_to(outside)
+    make_symlink(link, outside)
     with database(settings.paths.db_path) as conn:
         conn.executemany(
             "INSERT INTO attachments(id, course_id, stable_key, file_name, local_path) VALUES (?, ?, ?, ?, ?)",

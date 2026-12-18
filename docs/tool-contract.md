@@ -22,6 +22,10 @@ CLI の `uribo-mcp refresh`、MCP の `start_refresh`、定期同期のどの経
 ISO 8601 も受け付け、JST に直してから比較します。DB 上で `available=0` になった項目
 （非公開・削除・履修取消）は `get_deadlines` `get_today` `get_unread` `get_course` に出しません。
 
+`get_changes` の `since` は ISO 8601 の日付または日時（`+09:00` や `Z` などタイムゾーン付きも可）を受け付けます。
+時差の無い値は JST、日付だけ（例: `2026-12-17`）は JST のその日 0 時とみなし、UTC に直してから比較します。
+空文字と `null` は指定なしとして扱い、解釈できない値はエラーになります。
+
 うりぼーネットの掲示（source `uribo`、source_id `keiji/{type}/{genre}/{seq}`）は、未読一覧だけでなく
 件数のあるジャンルの一覧をすべて読みます（1 回の同期で最大 6 ジャンル。掲示の詳細は開かないので既読にはなりません）。
 `published_at` は「掲載日時」の列、`metadata` は `genre`・`posted_from`・`posted_until` です（既読・未読は入れません）。

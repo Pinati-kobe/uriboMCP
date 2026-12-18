@@ -26,6 +26,24 @@ def _parse_iso_jst(value: str) -> datetime:
     return _as_naive_jst(datetime.fromisoformat(value.replace("Z", "+00:00")))
 
 
+def _parse_since_utc(since: str | None) -> str | None:
+    """Parse an ISO 8601 date or datetime (naive = JST) to a UTC SQLite string."""
+    if not since:
+        return None
+    try:
+        parsed = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=JST)
+        utc_dt = parsed.astimezone(UTC)
+        if utc_dt.microsecond:
+            # detected_at has whole-second precision; round fractional lowers up so
+            # an instant after S.000 does not match rows stamped at S.
+            utc_dt = utc_dt.replace(microsecond=0) + timedelta(seconds=1)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"since must be an ISO 8601 date or datetime: {since!r}") from exc
+    return utc_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 INSTRUCTIONS = """\
 Personal, local-only Kobe University information server. Use only the configured
 user's own account. Prefer cached data and call start_refresh only when freshness
@@ -549,7 +567,11 @@ def build_server(settings: Settings | None = None):
         course: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """新規・更新・非公開化された授業コンテンツの履歴を返す。"""
+        """新規・更新・非公開化された授業コンテンツの履歴を返す。
+
+        since は ISO 8601 の日付または日時を受け付ける（時差無しは JST、日付だけは JST 0 時）。
+        """
+        since_utc = _parse_since_utc(since)
         with database(settings.paths.db_path, readonly=True) as conn:
             repository = Repository(conn)
             course_id = None
@@ -559,7 +581,7 @@ def build_server(settings: Settings | None = None):
                     return {"found": False, "course": course, "changes": []}
                 course_id = selected["id"]
             changes = repository.get_changes(
-                since=since,
+                since=since_utc,
                 course_id=course_id,
                 limit=_limit(settings, limit),
             )

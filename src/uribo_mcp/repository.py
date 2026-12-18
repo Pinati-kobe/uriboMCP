@@ -372,6 +372,10 @@ class Repository:
                 {key: payload[key] for key in changed},
                 category=payload["category"],
                 notify=not suppress_notification,
+                display={
+                    "title": payload["title"],
+                    "course_name": payload["course_name"],
+                },
             )
         self.conn.commit()
         return UpsertResult(
@@ -449,6 +453,10 @@ class Repository:
                 {"available": 1},
                 {"available": 0},
                 category=row["category"],
+                display={
+                    "title": row["title"],
+                    "course_name": row["course_name"],
+                },
             )
             changed += 1
         self.conn.commit()
@@ -629,6 +637,7 @@ class Repository:
         *,
         category: str,
         notify: bool = True,
+        display: dict[str, Any] | None = None,
     ) -> int:
         cur = self.conn.execute(
             """INSERT INTO item_revisions
@@ -652,8 +661,10 @@ class Repository:
             else None
         )
         if kind:
-            title = (after or before or {}).get("title") or source_id
-            course_name = (after or before or {}).get("course_name")
+            primary = after or before or {}
+            fallback = display or {}
+            title = primary.get("title") or fallback.get("title") or source_id
+            course_name = primary.get("course_name") or fallback.get("course_name")
             message = f"{course_name}: {title}" if course_name else str(title)
             importance = "action_required" if category in {"assignment", "test"} else "relevant"
             self.conn.execute(

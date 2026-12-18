@@ -54,10 +54,10 @@ def test_task_without_id_has_same_source_id_across_processes(tmp_path: Path) -> 
     ids_proc2 = _run_parse_in_subprocess(html_path, "2")
 
     digest_1 = hashlib.sha256(
-        f"第1回レポート\n{BASE}/lms/task?idnumber=CS101".encode("utf-8")
+        f"第1回レポート\n{BASE}/lms/task?idnumber=CS101".encode()
     ).hexdigest()[:16]
     digest_2 = hashlib.sha256(
-        f"演習プリント提出\n{BASE}/lms/task".encode("utf-8")
+        f"演習プリント提出\n{BASE}/lms/task".encode()
     ).hexdigest()[:16]
     expected = [
         f"assignment/CS101/{digest_1}",

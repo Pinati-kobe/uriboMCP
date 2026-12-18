@@ -89,7 +89,7 @@ def parse_tasks(html: str, *, base: str = BASE, source: str = "beef") -> list[di
         link = title_el.find("a", href=True) or row.find("a", href=True)
         url = urljoin(base, link["href"]) if link else f"{base}/lms/task"
         idnumber, cid = _id_from_url(url)
-        digest = cid or hashlib.sha256(f"{title}\n{url}".encode("utf-8")).hexdigest()[:16]
+        digest = cid or hashlib.sha256(f"{title}\n{url}".encode()).hexdigest()[:16]
         result.append({"source": source, "source_id": f"{category}/{idnumber or 'unknown'}/{digest}", "category": category,
                        "title": title, "body": None, "url": url, "course_name": clean(course.get_text()) if course else None,
                        "published_at": None, "deadline": _iso(deadline_el.get_text()) if deadline_el else None})

@@ -213,16 +213,17 @@ class BeefReadOnlyClient:
             data["idnumber"] = idnumber
         if rishunen:
             data["rishunen"] = rishunen
-        params = {"idnumber": idnumber} if idnumber else None
         referer = f"{self.base_url}/lms/course/information/list"
         if idnumber:
             referer = f"{referer}?idnumber={idnumber}"
-        return self._post(
+        text = self._post(
             "/lms/course/information/listdetail",
             data=data,
-            params=params,
             referer=referer,
         ).text
+        if not text.strip():
+            raise RuntimeError("BEEF+ announcement detail response was empty")
+        return text
 
     def download_attachment(
         self,

@@ -435,3 +435,33 @@ def test_course_header_keeps_missing_values_empty():
     assert header["instructors"] == []
     assert header["schedule_text"] is None
     assert header["term"] == "後期"
+
+
+ANNOUNCEMENT_DETAIL_HTML = r"""
+<div class="contents-detail">コース名 数値解析1</div>
+<div class="contents-detail">タイトル 休講のお知らせ</div>
+<div id="inofrmationDetailPartsBodyEditor" class="textareaContents"></div>
+<script>
+$(document).ready(function(){
+  _QuillUtil.inofrmationDetailParts.setJsonData("{\"ops\":[{\"insert\":\"11月5日の講義は休講にします。\\n資料: https://example.com/a\"},{\"insert\":\"\\n\"}]}");
+});
+</script>
+"""
+
+
+def test_announcement_detail_reads_quill_body_and_ignores_contents_detail():
+    detail = parse_announcement_detail(
+        ANNOUNCEMENT_DETAIL_HTML,
+        idnumber="C1",
+        info_id="44",
+    )
+    assert detail["body"] == "11月5日の講義は休講にします。\n資料: https://example.com/a"
+    assert "コース名" not in detail["body"]
+
+    without_script = ANNOUNCEMENT_DETAIL_HTML.split("<script>")[0]
+    no_script_detail = parse_announcement_detail(
+        without_script,
+        idnumber="C1",
+        info_id="44",
+    )
+    assert no_script_detail["body"] is None

@@ -36,7 +36,12 @@ def test_escaped_double_quotes_survive_both_layers():
 
 
 def test_only_the_allowed_editor_names_are_read():
-    assert set(ALLOWED_NAMES) == {"reportContents", "courseContents", "onlineContents"}
+    assert set(ALLOWED_NAMES) == {
+        "reportContents",
+        "courseContents",
+        "onlineContents",
+        "inofrmationDetailParts",
+    }
     for name in ("reportSubmissionText", "submissionText", "evilContents", ""):
         assert quill_text(REPORT_PAGE, name) is None, name
     # The submission text is in the page but never comes back through another name.
@@ -74,3 +79,11 @@ def test_the_editor_call_is_read_only_from_script_elements():
     assert quill_text(page, "reportContents") == "REAL"
     assert quill_text(f"<h1>{spoof}</h1><script>var x = 1;</script>", "reportContents") is None
     assert quill_text(f"<h1>{spoof}</h1>", "reportContents") is None
+
+
+def test_announcement_detail_editor_is_read():
+    js = r'_QuillUtil.inofrmationDetailParts.setJsonData("{\"ops\":[{\"insert\":\"11月5日の講義は休講にします。\\n資料: https://example.com/a\"},{\"insert\":\"\\n\"}]}");'
+    assert (
+        quill_text(in_script(js), "inofrmationDetailParts")
+        == "11月5日の講義は休講にします。\n資料: https://example.com/a"
+    )

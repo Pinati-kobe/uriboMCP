@@ -791,15 +791,26 @@ BEEF_FULL_DETAIL_HOURS = 20
 BEEF_GLOBAL_FINGERPRINT_KEY = "detail_fingerprints:beef:_global"
 
 
+def _parse_json_object(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _load_json_preference(conn, key: str) -> dict[str, Any]:
     row = conn.execute(
         "SELECT value FROM user_preferences WHERE key=?", (key,)
     ).fetchone()
-    try:
-        value = json.loads(row[0]) if row else {}
-    except (TypeError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
+    return _parse_json_object(row[0] if row else None)
+
+
+def _restore_stored_detail(enriched: dict[str, Any], stored: dict[str, Any]) -> None:
+    enriched["body"] = stored["body"]
+    enriched["deadline"] = stored["deadline"]
+    enriched["published_at"] = stored["published_at"]
+    enriched["metadata"] = _parse_json_object(stored["metadata_json"])
 
 
 def _set_preference(conn, key: str, value: str) -> None:
@@ -922,10 +933,7 @@ def _sync_beef(
                 and stored["available"]
             ):
                 # Unchanged since the detail page was last read: keep stored data.
-                enriched["body"] = stored["body"]
-                enriched["deadline"] = stored["deadline"]
-                enriched["published_at"] = stored["published_at"]
-                enriched["metadata"] = json.loads(stored["metadata_json"] or "{}")
+                _restore_stored_detail(enriched, stored)
                 new_global_fingerprints[source_id] = fingerprint
                 global_details_skipped += 1
                 enriched_items.append(enriched)
@@ -955,7 +963,7 @@ def _sync_beef(
                 elif item["category"] == "announcement":
                     information_id = item["source_id"].rsplit("/", 1)[-1]
                     idnumber = info_map.get(information_id)
-                    if idnumber:
+                    if idnumber and not information_id.startswith("derived-"):
                         detail = parse_announcement_detail(
                             client.fetch_announcement_detail(
                                 information_id=information_id,
@@ -980,6 +988,10 @@ def _sync_beef(
                     item.get("source_id"),
                     exc,
                 )
+                attachments = []
+                new_global_fingerprints.pop(source_id, None)
+                if stored is not None:
+                    _restore_stored_detail(enriched, stored)
             if attachments:
                 enriched["metadata"] = {
                     **(enriched.get("metadata") or {}),

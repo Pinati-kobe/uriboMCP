@@ -61,6 +61,15 @@ def summary_fingerprint(content: dict[str, Any], extra: Any = None) -> str:
     )
 METADATA_ONLY_CATEGORIES = {"test", "survey", "attendance"}
 AttachmentSyncOutcome = Literal["downloaded", "reused", "failed"]
+DetailStatus = Literal["not_requested", "ok", "failed"]
+
+
+def _json_object(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def ingest_items(
@@ -445,6 +454,7 @@ class CourseIngestor:
         for content in page["contents"]:
             category = str(content["category"])
             stable_id = str(content["stable_id"])
+            detail_status: DetailStatus = "not_requested"
             # Safety invariant: metadata-only activities are never opened.
             if category in DETAIL_CATEGORIES:
                 fingerprint = summary_fingerprint(
@@ -459,15 +469,15 @@ class CourseIngestor:
                     seen.append(stable_id)
                     counts["details_skipped"] += 1
                     continue
-                detailed = self._with_detail(content, idnumber=idnumber)
-                # Rows without a URL (e.g. a PDF listed under an assignment
-                # heading) send no request, so they need no polite pause.
-                if category == "announcement" or content.get("url"):
+                detail_status, content = self._fetch_detail(content, idnumber=idnumber)
+                # Rows without a request (e.g. a PDF listed under an assignment
+                # heading, or an announcement with a derived ID) send no
+                # request, so they need no polite pause.
+                if detail_status != "not_requested":
                     counts["details_fetched"] += 1
                     self.pause()
-                if detailed is not content:
+                if detail_status == "ok":
                     fingerprints[stable_id] = fingerprint
-                content = detailed
             elif category in METADATA_ONLY_CATEGORIES:
                 content = {
                     **content,
@@ -477,42 +487,20 @@ class CourseIngestor:
                         "read_policy": "metadata_only",
                     },
                 }
-            item = ItemRecord(
+            stored_row = (
+                self._stored_item_row(source, stable_id)
+                if detail_status == "failed"
+                else None
+            )
+            item = self._build_item_record(
+                content,
                 source=source,
-                source_id=str(content["stable_id"]),
                 category=category,
-                title=str(content["title"]),
-                body=content.get("body"),
-                url=content.get("url"),
                 course_name=course_name,
                 course_id=course_id,
-                published_at=content.get("published_at"),
-                deadline=content.get("deadline")
-                or (known_deadlines or {}).get(str(content["stable_id"]))
-                or content.get("available_until"),
-                metadata={
-                    "idnumber": idnumber,
-                    "available_from": content.get("available_from"),
-                    "available_until": content.get("available_until"),
-                    "submission_status": content.get("submission_status"),
-                    "group_title": content.get("group_title"),
-                    "attachment_manifest": [
-                        {
-                            key: attachment.get(key)
-                            for key in (
-                                "stable_id",
-                                "name",
-                                "content_id",
-                                "resource_id",
-                                "object_name",
-                                "scan_status",
-                                "open_end_at",
-                            )
-                        }
-                        for attachment in content.get("attachments") or []
-                    ],
-                    **(content.get("metadata") or {}),
-                },
+                idnumber=idnumber,
+                known_deadlines=known_deadlines,
+                stored_row=stored_row,
             )
             item_result = self.repository.upsert_item(item)
             seen.append(item.source_id)
@@ -520,7 +508,7 @@ class CourseIngestor:
                 counts["items_created"] += 1
             elif item_result.changed_fields:
                 counts["items_updated"] += 1
-            if category not in METADATA_ONLY_CATEGORIES:
+            if category not in METADATA_ONLY_CATEGORIES and detail_status != "failed":
                 attachment_counts = self.sync_item_attachments(
                     item_id=item_result.id,
                     course_id=course_id,
@@ -661,10 +649,91 @@ class CourseIngestor:
         ).fetchone()
         return bool(row and row[0])
 
-    def _with_detail(self, content: dict[str, Any], *, idnumber: str) -> dict[str, Any]:
+    def _stored_item_row(self, source: str, source_id: str) -> Any:
+        return self.repository.conn.execute(
+            """SELECT body, published_at, deadline, metadata_json
+               FROM items WHERE source=? AND source_id=?""",
+            (source, source_id),
+        ).fetchone()
+
+    @staticmethod
+    def _build_item_record(
+        content: dict[str, Any],
+        *,
+        source: str,
+        category: str,
+        course_name: str,
+        course_id: int,
+        idnumber: str,
+        known_deadlines: dict[str, str] | None,
+        stored_row: Any,
+    ) -> ItemRecord:
+        if stored_row is not None:
+            body = stored_row["body"]
+            published_at = stored_row["published_at"]
+            deadline = stored_row["deadline"]
+            metadata = _json_object(stored_row["metadata_json"])
+        else:
+            body = content.get("body")
+            published_at = content.get("published_at")
+            deadline = (
+                content.get("deadline")
+                or (known_deadlines or {}).get(str(content["stable_id"]))
+                or content.get("available_until")
+            )
+            metadata = {
+                "idnumber": idnumber,
+                "available_from": content.get("available_from"),
+                "available_until": content.get("available_until"),
+                "submission_status": content.get("submission_status"),
+                "group_title": content.get("group_title"),
+                "attachment_manifest": [
+                    {
+                        key: attachment.get(key)
+                        for key in (
+                            "stable_id",
+                            "name",
+                            "content_id",
+                            "resource_id",
+                            "object_name",
+                            "scan_status",
+                            "open_end_at",
+                        )
+                    }
+                    for attachment in content.get("attachments") or []
+                ],
+                **(content.get("metadata") or {}),
+            }
+        return ItemRecord(
+            source=source,
+            source_id=str(content["stable_id"]),
+            category=category,
+            title=str(content["title"]),
+            body=body,
+            url=content.get("url"),
+            course_name=course_name,
+            course_id=course_id,
+            published_at=published_at,
+            deadline=deadline,
+            metadata=metadata,
+        )
+
+    def _fetch_detail(
+        self, content: dict[str, Any], *, idnumber: str
+    ) -> tuple[DetailStatus, dict[str, Any]]:
+        category = content["category"]
         url = str(content.get("url") or "")
+        source_id = str(content["stable_id"]).rsplit("/", 1)[-1]
+        if category == "assignment" and not url:
+            return "not_requested", content
+        if category == "announcement" and source_id.startswith("derived-"):
+            # The parser could not find an informationId; posting the derived
+            # one would only ask BEEF+ for a record that does not exist.
+            return "not_requested", content
+        if category not in ("assignment", "announcement"):
+            return "not_requested", content
         try:
-            if content["category"] == "assignment" and url:
+            if category == "assignment":
                 query = parse_qs(urlparse(url).query)
                 detail = parse_assignment_detail(
                     self.client.fetch_assignment_detail(url),
@@ -672,9 +741,7 @@ class CourseIngestor:
                     report_id=(query.get("reportId") or [None])[0],
                     base_url=self.client.base_url,
                 )
-                return self._merge_content(content, detail)
-            if content["category"] == "announcement":
-                source_id = str(content["stable_id"]).rsplit("/", 1)[-1]
+            else:
                 detail = parse_announcement_detail(
                     self.client.fetch_announcement_detail(
                         information_id=source_id,
@@ -685,10 +752,10 @@ class CourseIngestor:
                     info_id=source_id,
                     base_url=self.client.base_url,
                 )
-                return self._merge_content(content, detail)
         except Exception as exc:
             LOGGER.warning("detail fetch failed for %s: %s", content.get("stable_id"), exc)
-        return content
+            return "failed", content
+        return "ok", self._merge_content(content, detail)
 
     @staticmethod
     def _merge_content(

@@ -79,7 +79,7 @@ def test_read_only_allowlist_blocks_activity_actions() -> None:
     post = next(call for call in session.calls if call[0] == "POST")
     assert post[2]["data"]["_csrf"] == "csrf-token"
     assert post[2]["data"]["informationId"] == "1"
-    assert post[2]["params"] == {"idnumber": "C1"}
+    assert post[2].get("params") is None
     assert post[2]["headers"]["Referer"].endswith(
         "/lms/course/information/list?idnumber=C1"
     )
@@ -166,3 +166,39 @@ def test_report_submission_download_recipe(tmp_path: Path) -> None:
         "/lms/course/report/submission"
         "?idnumber=20261X0031001&reportId=66853"
     )
+
+
+def test_announcement_detail_posts_form_without_query_params() -> None:
+    session = FakeSession()
+    client = BeefReadOnlyClient(session)
+    html = client.fetch_announcement_detail(
+        information_id="12",
+        idnumber="C1",
+        rishunen="2026",
+    )
+    assert "Announcement" in html
+    post = next(call for call in session.calls if call[0] == "POST")
+    assert post[2].get("params") is None
+    assert post[2]["data"]["informationId"] == "12"
+    assert post[2]["data"]["idnumber"] == "C1"
+    assert post[2]["data"]["_csrf"] == "csrf-token"
+    assert post[2]["data"]["rishunen"] == "2026"
+    assert post[2]["headers"]["Referer"].endswith(
+        "/lms/course/information/list?idnumber=C1"
+    )
+
+
+def test_announcement_detail_raises_on_empty_response() -> None:
+    class EmptyAnnouncementSession(FakeSession):
+        def __init__(self, body: str) -> None:
+            super().__init__()
+            self._body = body
+
+        def post(self, url: str, **kwargs):
+            self.calls.append(("POST", url, kwargs))
+            return FakeResponse(url, text=self._body)
+
+    for blank in ("", "   \n\t  "):
+        client = BeefReadOnlyClient(EmptyAnnouncementSession(blank))
+        with pytest.raises(RuntimeError, match="empty"):
+            client.fetch_announcement_detail(information_id="12", idnumber="C1")

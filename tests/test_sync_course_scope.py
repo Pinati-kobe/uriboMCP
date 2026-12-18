@@ -396,3 +396,166 @@ def test_ensure_course_from_the_timetable_keeps_term_and_summary(tmp_path: Path,
             assert row["available"] == 1
             assert (row["term"], row["summary"], row["academic_year"]) == ("後期", "概要の本文", 2026)
             assert row["schedule_text"] == "木曜日 3 限"
+
+
+def test_global_announcement_detail_failure_keeps_stored_body(
+    tmp_path: Path, beef: Beef, monkeypatch
+) -> None:
+    """Acceptance criteria 7."""
+    settings = load_settings(root=tmp_path)
+    beef.info_map["88"] = "OLD"
+    beef.information.append(_announcement("88", "OLD"))
+    sync_module._sync_beef(settings)
+    assert _items(settings)["announcement/info/88"]["body"] == "お知らせ本文"
+
+    _make_full_detail_pass_due(settings)
+
+    def fail_ann(*, information_id: str, idnumber: str, rishunen: str | None = None) -> str:
+        beef.client.details_fetched.append(f"information/{idnumber}/{information_id}")
+        raise RuntimeError("BEEF+ announcement detail response was empty")
+
+    monkeypatch.setattr(beef.client, "fetch_announcement_detail", fail_ann)
+    sync_module._sync_beef(settings)
+    assert _items(settings)["announcement/info/88"]["body"] == "お知らせ本文"
+
+
+def test_global_announcement_detail_failure_keeps_metadata_and_retries_next_sync(
+    tmp_path: Path, beef: Beef, monkeypatch
+) -> None:
+    """Acceptance criteria 7b."""
+    settings = load_settings(root=tmp_path)
+    beef.info_map["88"] = "OLD"
+    row_88 = _announcement("88", "OLD")
+    row_88["published_at"] = None
+    beef.information.append(row_88)
+
+    state = {"mode": "first"}
+
+    def fake_ann(*, information_id: str, idnumber: str, rishunen: str | None = None) -> str:
+        beef.client.details_fetched.append(f"information/{idnumber}/{information_id}")
+        if state["mode"] == "first":
+            return (
+                "<div id='contents'><h2>お知らせ88</h2>"
+                "<p>公開：2026/11/18 09:30</p>"
+                "<div class='body'>初回のお知らせ本文</div>"
+                "<a href='/lms/course/download?id=88' download>handout.pdf</a></div>"
+            )
+        if state["mode"] == "fail":
+            raise RuntimeError("BEEF+ announcement detail response was empty")
+        return "<div id='contents'><div class='body'>再取得したお知らせ本文</div></div>"
+
+    monkeypatch.setattr(beef.client, "fetch_announcement_detail", fake_ann)
+    sync_module._sync_beef(settings)
+
+    first_row = _items(settings)["announcement/info/88"]
+    assert first_row["body"] == "初回のお知らせ本文"
+    assert first_row["published_at"] == "2026-11-18T09:30"
+    first_meta = sync_module.json.loads(first_row["metadata_json"])
+    assert first_meta["idnumber"] == "OLD"
+    assert [a["name"] for a in first_meta["attachment_manifest"]] == ["handout.pdf"]
+    assert "announcement/info/88" in sync_module.json.loads(_preferences(settings)[GLOBAL_KEY])
+
+    # 2nd sync: list summary changes, detail fetch fails; stored values remain and fingerprint is cleared.
+    row_88["title"] = "お知らせ88（更新）"
+    row_88["published_at"] = "2026-11-19T00:00"
+    state["mode"] = "fail"
+    second = sync_module._sync_beef(settings)
+    assert second["full_detail_pass"] is False
+    second_row = _items(settings)["announcement/info/88"]
+    assert second_row["body"] == "初回のお知らせ本文"
+    assert second_row["published_at"] == "2026-11-18T09:30"
+    assert sync_module.json.loads(second_row["metadata_json"]) == first_meta
+    assert "announcement/info/88" not in sync_module.json.loads(_preferences(settings)[GLOBAL_KEY])
+
+    # 3rd sync (still within full-detail interval): retried and updated.
+    state["mode"] = "retry"
+    beef.client.details_fetched.clear()
+    third = sync_module._sync_beef(settings)
+    assert third["full_detail_pass"] is False
+    assert "information/OLD/88" in beef.client.details_fetched
+    assert _items(settings)["announcement/info/88"]["body"] == "再取得したお知らせ本文"
+    assert "announcement/info/88" in sync_module.json.loads(_preferences(settings)[GLOBAL_KEY])
+
+
+def test_full_detail_pass_refetches_null_body_on_course_page(
+    tmp_path: Path, beef: Beef, monkeypatch
+) -> None:
+    """Acceptance criteria 7c (course page path)."""
+    settings = load_settings(root=tmp_path)
+    orig_fetch_course = beef.client.fetch_course
+
+    def course_with_ann(idnumber: str) -> str:
+        html = orig_fetch_course(idnumber)
+        if idnumber == "C1":
+            html += (
+                '<div class="course-result-list sortInformationBlock">'
+                '<a href="/lms/course/information?idnumber=C1&amp;infoId=41">休講のお知らせ</a>'
+                "</div>"
+            )
+        return html
+
+    state = {"has_body": False}
+
+    def fake_ann(*, information_id: str, idnumber: str, rishunen: str | None = None) -> str:
+        beef.client.details_fetched.append(f"information/{idnumber}/{information_id}")
+        if state["has_body"]:
+            return "<div id='modalContents'><h2>休講のお知らせ</h2><div class='body'>取り直したコースお知らせ</div></div>"
+        return "<div id='modalContents'><h2>休講のお知らせ</h2></div>"
+
+    monkeypatch.setattr(beef.client, "fetch_course", course_with_ann)
+    monkeypatch.setattr(beef.client, "fetch_announcement_detail", fake_ann)
+
+    sync_module._sync_beef(settings)
+    assert _items(settings)["announcement/C1/41"]["body"] is None
+    assert "announcement/C1/41" in sync_module.json.loads(
+        _preferences(settings)["detail_fingerprints:beef:C1"]
+    )
+
+    state["has_body"] = True
+    beef.client.details_fetched.clear()
+    within = sync_module._sync_beef(settings)
+    assert within["full_detail_pass"] is False
+    assert "information/C1/41" not in beef.client.details_fetched
+    assert _items(settings)["announcement/C1/41"]["body"] is None
+
+    _make_full_detail_pass_due(settings)
+    after = sync_module._sync_beef(settings)
+    assert after["full_detail_pass"] is True
+    assert "information/C1/41" in beef.client.details_fetched
+    assert _items(settings)["announcement/C1/41"]["body"] == "取り直したコースお知らせ"
+
+
+def test_full_detail_pass_refetches_null_body_on_global_list(
+    tmp_path: Path, beef: Beef, monkeypatch
+) -> None:
+    """Acceptance criteria 7c (global list path)."""
+    settings = load_settings(root=tmp_path)
+    beef.info_map["88"] = "OLD"
+    beef.information.append(_announcement("88", "OLD"))
+
+    state = {"has_body": False}
+
+    def fake_ann(*, information_id: str, idnumber: str, rishunen: str | None = None) -> str:
+        beef.client.details_fetched.append(f"information/{idnumber}/{information_id}")
+        if state["has_body"]:
+            return "<div id='modalContents'><h2>お知らせ88</h2><div class='body'>取り直した全体一覧お知らせ</div></div>"
+        return "<div id='modalContents'><h2>お知らせ88</h2></div>"
+
+    monkeypatch.setattr(beef.client, "fetch_announcement_detail", fake_ann)
+
+    sync_module._sync_beef(settings)
+    assert _items(settings)["announcement/info/88"]["body"] is None
+    assert "announcement/info/88" in sync_module.json.loads(_preferences(settings)[GLOBAL_KEY])
+
+    state["has_body"] = True
+    beef.client.details_fetched.clear()
+    within = sync_module._sync_beef(settings)
+    assert within["full_detail_pass"] is False
+    assert "information/OLD/88" not in beef.client.details_fetched
+    assert _items(settings)["announcement/info/88"]["body"] is None
+
+    _make_full_detail_pass_due(settings)
+    after = sync_module._sync_beef(settings)
+    assert after["full_detail_pass"] is True
+    assert "information/OLD/88" in beef.client.details_fetched
+    assert _items(settings)["announcement/info/88"]["body"] == "取り直した全体一覧お知らせ"

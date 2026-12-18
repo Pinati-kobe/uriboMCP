@@ -13,7 +13,13 @@ import re
 # Only these editors hold a page's own description.  A grader may fill other
 # editors (``reportSubmissionText`` and friends) with text a student typed, so
 # they are not readable here.
-ALLOWED_NAMES = ("reportContents", "courseContents", "onlineContents")
+# ``inofrmationDetailParts`` (BEEF+'s spelling) holds an announcement's body.
+ALLOWED_NAMES = (
+    "reportContents",
+    "courseContents",
+    "onlineContents",
+    "inofrmationDetailParts",
+)
 
 _JS_STRING = r'"((?:\\.|[^"\\])*)"'
 _SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.S | re.I)

@@ -612,3 +612,311 @@ def test_office_document_extraction_follows_the_feature_setting(
     else:
         assert "office_documents" in (row["error_message"] or "")
         assert chunks == []
+
+
+class _DetailSwitchClient(FakeClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.status = "未提出"
+        self.fail_details = False
+        self.ann_body = "初回のお知らせ本文"
+        self.assign_body = "初回の課題本文"
+        self.with_attachments = False
+        self.urlless_desc = '<div class="description">一覧の説明1</div>'
+
+    def fetch_course(self, idnumber: str) -> str:
+        ann_attachment = (
+            '<a href="/lms/course/download?id=1" download>list_note.txt</a>'
+            if self.with_attachments
+            else ""
+        )
+        urlless_row = (
+            f"""
+<article class="contents-item" data-module="report" data-content-id="9">
+  <span class="report-title">資料課題</span>
+  {self.urlless_desc}
+</article>"""
+            if self.with_attachments
+            else ""
+        )
+        return f"""
+<h1 class="course-title">解析学</h1>
+<div class="course-result-list sortInformationBlock">
+  <a href="/lms/course/information?idnumber=C1&amp;infoId=41">休講のお知らせ</a>
+  {ann_attachment}
+</div>
+<div class="course-result-list contents-display-flex sortReportBlock clearfix">
+  <a class="course-view-report-name reportTitle" href="/lms/course/report/submission?idnumber=C1&amp;reportId=7">自習シート</a>
+  <div class="course-view-report-time-start timeStart">2026/11/17 11:40</div>
+  <div class="course-view-report-time-end timeEnd">2026/11/24 10:40</div>
+  <div class="course-view-report-status submitStatus"><label>{self.status}</label></div>
+</div>
+{urlless_row}
+"""
+
+    def fetch_announcement_detail(self, **kwargs) -> str:
+        self.detail_calls += 1
+        if self.fail_details:
+            raise RuntimeError("BEEF+ announcement detail response was empty")
+        att = (
+            "<a href='/lms/course/download?id=2' download>ann_detail.txt</a>"
+            if self.with_attachments
+            else ""
+        )
+        return (
+            "<div id='modalContents'><h2>休講のお知らせ</h2>"
+            "<p>公開：2026/11/18 09:00</p>"
+            f"<div class='body'>{self.ann_body}</div>{att}</div>"
+        )
+
+    def fetch_assignment_detail(self, url: str) -> str:
+        self.detail_calls += 1
+        if self.fail_details:
+            raise RuntimeError("detail fetch failed")
+        att = (
+            "<a href='/lms/course/download?id=3' download>assign_detail.txt</a>"
+            if self.with_attachments
+            else ""
+        )
+        return (
+            "<div id='contents'><h2 class='contents-title'>自習シート</h2>"
+            "<p>公開終了：2026/12/01 23:59</p>"
+            "<div class='contents-detail contents-vertical'>"
+            "<div class='contents-header contents-header-txt'><span class='bold-txt'>提出期間</span></div>"
+            "<div class='contents-input-area'><span>2026/11/17 11:40</span><span>～</span><span>2026/11/24 10:40</span></div>"
+            "</div>"
+            "<p>期限内提出</p>"
+            f"<div class='body'>{self.assign_body}</div>{att}</div>"
+        )
+
+    def download_attachment(
+        self, attachment, *, destination_dir: Path, max_bytes: int
+    ):
+        self.download_calls += 1
+        destination_dir.mkdir(parents=True, exist_ok=True)
+        name = str(attachment["name"])
+        path = destination_dir / name
+        path.write_text(f"content:{name}", encoding="utf-8")
+        return DownloadedFile(
+            path=path,
+            file_name=name,
+            media_type="text/plain",
+            size_bytes=path.stat().st_size,
+            response_url=f"https://beefplus.center.kobe-u.ac.jp/lms/course/download?name={name}",
+        )
+
+
+def test_detail_failure_preserves_stored_fields_and_retries_next_sync(
+    tmp_path: Path,
+) -> None:
+    """Acceptance criteria 5."""
+    settings = load_settings(root=tmp_path)
+    client = _DetailSwitchClient()
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+
+        ann_before = dict(
+            connection.execute(
+                "SELECT body,published_at,deadline,metadata_json FROM items WHERE source_id='announcement/C1/41'"
+            ).fetchone()
+        )
+        assign_before = dict(
+            connection.execute(
+                "SELECT body,published_at,deadline,metadata_json FROM items WHERE source_id='assignment/C1/7'"
+            ).fetchone()
+        )
+        assert ann_before["body"] == "初回のお知らせ本文"
+        assert ann_before["published_at"] == "2026-11-18T09:00"
+        assert assign_before["body"] == "初回の課題本文"
+        assert assign_before["deadline"] == "2026-11-24T10:40"
+        assign_meta = json.loads(assign_before["metadata_json"])
+        assert assign_meta["available_until"] == "2026-12-01T23:59"
+        assert assign_meta["submission_status"] == "submitted"
+
+        # 2nd sync: detail fetches raise; stored values must stay and fingerprints must not be saved.
+        client.fail_details = True
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=False)
+
+        ann_after = dict(
+            connection.execute(
+                "SELECT body,published_at,deadline,metadata_json FROM items WHERE source_id='announcement/C1/41'"
+            ).fetchone()
+        )
+        assign_after = dict(
+            connection.execute(
+                "SELECT body,published_at,deadline,metadata_json FROM items WHERE source_id='assignment/C1/7'"
+            ).fetchone()
+        )
+        assert ann_after == ann_before
+        assert assign_after == assign_before
+        fps = json.loads(
+            connection.execute(
+                "SELECT value FROM user_preferences WHERE key='detail_fingerprints:beef:C1'"
+            ).fetchone()["value"]
+        )
+        assert "announcement/C1/41" not in fps
+        assert "assignment/C1/7" not in fps
+
+        # 3rd sync: even with skip_unchanged_details=True, failed items are retried.
+        client.fail_details = False
+        client.ann_body = "再取得のお知らせ"
+        client.assign_body = "再取得の課題"
+        third = ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+        assert third["details_fetched"] == 2
+        assert third["details_skipped"] == 0
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='announcement/C1/41'"
+            ).fetchone()["body"]
+            == "再取得のお知らせ"
+        )
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='assignment/C1/7'"
+            ).fetchone()["body"]
+            == "再取得の課題"
+        )
+
+
+def test_a_url_that_cannot_be_parsed_counts_as_a_failed_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad assignment URL must not stop the course sync or wipe stored fields."""
+    import uribo_mcp.ingest as ingest_module
+
+    settings = load_settings(root=tmp_path)
+    client = _DetailSwitchClient()
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+
+        def broken_urlparse(url: str):
+            raise ValueError("Invalid IPv6 URL")
+
+        monkeypatch.setattr(ingest_module, "urlparse", broken_urlparse)
+        result = ingestor.sync_course(idnumber="C1", skip_unchanged_details=False)
+        row = connection.execute(
+            "SELECT body FROM items WHERE source_id='assignment/C1/7'"
+        ).fetchone()
+    assert result["details_fetched"] == 2
+    assert row["body"] == "初回の課題本文"
+
+
+def test_detail_failure_skips_attachments_and_unrequested_row_is_not_preserved(
+    tmp_path: Path,
+) -> None:
+    """Acceptance criteria 5b."""
+    settings = load_settings(root=tmp_path)
+    client = _DetailSwitchClient()
+    client.with_attachments = True
+    with database(settings.paths.db_path) as connection:
+        ingestor = _ingestor(settings, connection, client)
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+
+        assert client.download_calls == 3
+        ann_manifest_1 = json.loads(
+            connection.execute(
+                "SELECT metadata_json FROM items WHERE source_id='announcement/C1/41'"
+            ).fetchone()["metadata_json"]
+        )["attachment_manifest"]
+        assign_manifest_1 = json.loads(
+            connection.execute(
+                "SELECT metadata_json FROM items WHERE source_id='assignment/C1/7'"
+            ).fetchone()["metadata_json"]
+        )["attachment_manifest"]
+        assert len(ann_manifest_1) == 2
+        assert len(assign_manifest_1) == 1
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='assignment/C1/9'"
+            ).fetchone()["body"]
+            == "一覧の説明1"
+        )
+
+        # 2nd sync: detail fetches fail, and URL-less row loses its list description.
+        client.fail_details = True
+        client.urlless_desc = ""
+        client.download_calls = 0
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=False)
+
+        assert client.download_calls == 0
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM attachments WHERE available=1"
+            ).fetchone()[0]
+            == 3
+        )
+        assert (
+            json.loads(
+                connection.execute(
+                    "SELECT metadata_json FROM items WHERE source_id='announcement/C1/41'"
+                ).fetchone()["metadata_json"]
+            )["attachment_manifest"]
+            == ann_manifest_1
+        )
+        assert (
+            json.loads(
+                connection.execute(
+                    "SELECT metadata_json FROM items WHERE source_id='assignment/C1/7'"
+                ).fetchone()["metadata_json"]
+            )["attachment_manifest"]
+            == assign_manifest_1
+        )
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='assignment/C1/9'"
+            ).fetchone()["body"]
+            is None
+        )
+
+        # 3rd sync: retrying detail saves the new bodies.
+        client.fail_details = False
+        client.ann_body = "更新のお知らせ"
+        client.assign_body = "更新の課題"
+        ingestor.sync_course(idnumber="C1", skip_unchanged_details=True)
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='announcement/C1/41'"
+            ).fetchone()["body"]
+            == "更新のお知らせ"
+        )
+        assert (
+            connection.execute(
+                "SELECT body FROM items WHERE source_id='assignment/C1/7'"
+            ).fetchone()["body"]
+            == "更新の課題"
+        )
+
+
+class _DerivedAnnouncementClient(FakeClient):
+    def fetch_course(self, idnumber: str) -> str:
+        return """
+<h1 class="course-title">解析学</h1>
+<div class="course-result-list sortInformationBlock">
+  <span class="title">連絡事項</span>
+  <div class="description">一覧のみの連絡</div>
+</div>
+"""
+
+
+def test_derived_announcement_skips_detail_fetch_and_pause(tmp_path: Path) -> None:
+    """Acceptance criteria 6."""
+    settings = load_settings(root=tmp_path)
+    client = _DerivedAnnouncementClient()
+    pauses: list[int] = []
+    with database(settings.paths.db_path) as connection:
+        result = CourseIngestor(
+            settings=settings,
+            repository=Repository(connection),
+            client=client,
+            pause=lambda: pauses.append(1),
+        ).sync_course(idnumber="C1", skip_unchanged_details=True)
+        row = connection.execute(
+            "SELECT source_id,body FROM items WHERE category='announcement'"
+        ).fetchone()
+    assert client.detail_calls == 0
+    assert result["details_fetched"] == 0
+    assert pauses == []
+    assert row["source_id"].startswith("announcement/C1/derived-")
+    assert row["body"] == "一覧のみの連絡"

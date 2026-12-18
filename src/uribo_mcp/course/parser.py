@@ -608,6 +608,15 @@ def _parse_detail(html: str, *, category: str, idnumber: str | None, content_id:
             or _text(root.select_one(".body, .description, .detail-body"))
             or None
         )
+    elif category == "announcement":
+        # An announcement's text is data in a Quill script (BEEF+ spells the
+        # editor name "inofrmationDetailParts").  Do not fall back to
+        # .contents-detail (metadata rows like コース名) or the whole page text.
+        body = (
+            quill_text(html, "inofrmationDetailParts")
+            or _text(root.select_one(".body, .description, .detail-body"))
+            or None
+        )
     content = CourseContent(
         stable_id=f"{category}/{resolved_course}/{resolved_content}", category=category,
         title=title, url=None, body=body, published_at=published,
